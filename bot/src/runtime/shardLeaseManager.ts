@@ -95,10 +95,20 @@ export class ShardLeaseManager {
     this.instanceId = options.instanceId;
     this.totalShards = options.totalShards;
     this.maxShards = options.maxShards ?? options.totalShards;
-    this.leaseTtlMs = options.leaseTtlMs ?? 30_000;
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? 10_000;
+    // On Blip Host shared slots (single-instance), scale default shard lease
+    // TTL and heartbeat intervals to match the configured minimum timer
+    // interval while keeping startup claim retries bounded.
+    const sharedMinMs =
+      process.env.BLIPHOST_SLOT === 'shared'
+        ? Number(process.env.BLIPHOST_SHARED_MIN_INTERVAL_MS || 0)
+        : 0;
+    this.leaseTtlMs =
+      options.leaseTtlMs ?? (sharedMinMs >= 60_000 ? Math.round(sharedMinMs * 2.5) : 30_000);
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ?? (sharedMinMs >= 60_000 ? sharedMinMs : 10_000);
     this.claimRetryIntervalMs = options.claimRetryIntervalMs ?? 2_000;
-    this.claimRetryWindowMs = options.claimRetryWindowMs ?? this.leaseTtlMs * 1.5;
+    this.claimRetryWindowMs =
+      options.claimRetryWindowMs ?? Math.min(this.leaseTtlMs * 1.5, 45_000);
     this.onLeaseLost = options.onLeaseLost;
     this.report = options.report;
     this.setIntervalFn = options.setInterval ?? setInterval;

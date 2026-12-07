@@ -19,7 +19,9 @@ export class EventLoopDelay {
   private histogram: IntervalHistogram | undefined;
 
   start(): void {
-    if (this.histogram) return;
+    // Skip the 10 ms native event-loop histogram on Blip Host shared slots to
+    // avoid continuous background CPU overhead on single-instance deployments.
+    if (process.env.BLIPHOST_SLOT === 'shared' || this.histogram) return;
     this.histogram = monitorEventLoopDelay({ resolution: RESOLUTION_MS });
     this.histogram.enable();
   }

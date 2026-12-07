@@ -1,0 +1,185 @@
+name: Sync Upstream
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: gregzaal/Auto-Voice-Channels
+  UPSTREAM_BRANCH: main
+  TARGET_BRANCH: bliphost
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TARGET_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT || secrets.GITHUB_TOKEN }}
+
+      - name: Fetch upstream and check if ahead
+        id: fetch
+        run: |
+          git config user.name "bliphost"
+          git config user.email "363113110+bliphost@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "${UPSTREAM_BRANCH}"
+          UPSTREAM_SHA=$(git rev-parse "upstream/${UPSTREAM_BRANCH}")
+          echo "upstream_sha=${UPSTREAM_SHA}" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=${UPSTREAM_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          if git merge-base --is-ancestor "${UPSTREAM_SHA}" HEAD; then
+            echo "needs_sync=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with ${UPSTREAM_REPO}@${UPSTREAM_SHA:0:7}."
+          else
+            echo "needs_sync=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream ${UPSTREAM_REPO}@${UPSTREAM_SHA:0:7} has new commits."
+          fi
+
+      - name: Attempt clean merge
+        if: steps.fetch.outputs.needs_sync == 'true'
+        id: merge
+        continue-on-error: true
+        run: |
+          git merge --no-edit "upstream/${UPSTREAM_BRANCH}" -m "chore: sync upstream ${UPSTREAM_REPO}@${{ steps.fetch.outputs.upstream_short }}"
+
+      - name: Abort conflicted merge
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.merge.outcome == 'failure'
+        run: |
+          git status --short
+          git merge --abort || true
+
+      - name: Setup pnpm
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.merge.outcome == 'success'
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.merge.outcome == 'success'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install, build, and typecheck merged code
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.merge.outcome == 'success'
+        id: verify
+        continue-on-error: true
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          pnpm run typecheck
+
+      - name: Push verified merge
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.merge.outcome == 'success' && steps.verify.outcome == 'success'
+        id: push
+        continue-on-error: true
+        run: |
+          git push origin "HEAD:${TARGET_BRANCH}"
+
+      - name: Report sync failure via issue
+        if: >-
+          steps.fetch.outputs.needs_sync == 'true' && (
+            steps.merge.outcome == 'failure' ||
+            steps.verify.outcome == 'failure' ||
+            steps.push.outcome == 'failure'
+          )
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const upstreamRepo = process.env.UPSTREAM_REPO;
+            const upstreamBranch = process.env.UPSTREAM_BRANCH;
+            const targetBranch = process.env.TARGET_BRANCH;
+            const sha = '${{ steps.fetch.outputs.upstream_sha }}';
+            const shortSha = '${{ steps.fetch.outputs.upstream_short }}';
+            const mergeFailed = '${{ steps.merge.outcome }}' === 'failure';
+            const verifyFailed = '${{ steps.verify.outcome }}' === 'failure';
+            const reason = mergeFailed
+              ? 'Merge conflict with upstream changes'
+              : verifyFailed
+                ? 'Merged cleanly, but `pnpm run build` / `pnpm run typecheck` failed'
+                : 'Push failed (upstream may have modified `.github/workflows/*`, which requires a maintainer push or `SYNC_PAT` with `workflow` scope)';
+
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const title = `Upstream sync needs manual merge (${shortSha})`;
+            const body = [
+              `Automatic sync from \`${upstreamRepo}@${upstreamBranch}\` (\`${sha}\`) into \`${targetBranch}\` was held.`,
+              '',
+              `**Reason:** ${reason}`,
+              `**Workflow run:** ${runUrl}`,
+              '',
+              'To resolve locally:',
+              '```bash',
+              `git fetch upstream ${upstreamBranch}`,
+              `git checkout ${targetBranch}`,
+              `git merge upstream/${upstreamBranch}`,
+              'pnpm install --frozen-lockfile && pnpm run build && pnpm run typecheck',
+              `git push origin ${targetBranch}`,
+              '```',
+            ].join('\n');
+
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 50,
+            });
+            const existing = issues.find((i) => !i.pull_request && i.title.startsWith('Upstream sync needs manual merge'));
+            if (existing) {
+              if (!existing.title.includes(shortSha)) {
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: existing.number,
+                  title,
+                  body,
+                });
+              }
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title,
+                body,
+              });
+            }
+            core.setFailed(`Held upstream sync at ${shortSha}: ${reason}`);
+
+      - name: Close resolved sync issues
+        if: steps.fetch.outputs.needs_sync == 'true' && steps.push.outcome == 'success'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const shortSha = '${{ steps.fetch.outputs.upstream_short }}';
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              per_page: 50,
+            });
+            for (const issue of issues) {
+              if (!issue.pull_request && issue.title.startsWith('Upstream sync needs manual merge')) {
+                await github.rest.issues.createComment({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  body: `Resolved automatically: synced upstream \`${shortSha}\` and verified build.`,
+                });
+                await github.rest.issues.update({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  issue_number: issue.number,
+                  state: 'closed',
+                });
+              }
+            }
